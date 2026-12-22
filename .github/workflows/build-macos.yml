@@ -16,22 +16,23 @@ concurrency:
   group: lotra-macos-release
   cancel-in-progress: false
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 90
     environment: macos-release
+    permissions:
+      contents: read
     env:
-      RELEASE_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ inputs.release_tag }}
-      BUILDER_REF: ${{ inputs.builder_ref }}
     steps:
       - name: Prepare
         env:
           BUILDER_REPO: ${{ secrets.LOTRA_BUILDER_REPO }}
+          BUILDER_REF: ${{ inputs.builder_ref }}
         shell: bash
         run: |
           set -euo pipefail
@@ -39,7 +40,7 @@ jobs:
             echo "Invalid release_tag" >&2
             exit 2
           fi
-          if [[ ! "$BUILDER_REF" =~ ^[A-Za-z0-9._/@-]+$ || "$BUILDER_REF" == -* || "$BUILDER_REF" == *".."* ]]; then
+          if [[ ! "$BUILDER_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid builder_ref" >&2
             exit 2
           fi
@@ -68,24 +69,45 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: .cache/macos
-          key: macos-15-cache-${{ github.run_id }}
-          restore-keys: |
-            macos-15-cache-
-
+      # No cache step: caches in a public repository can be restored by
+      # workflows from forks, so build output must never be stored in one.
       - name: Build
         env:
-          CACHE_ROOT: ${{ github.workspace }}/.cache/macos
+          BUILDER_REF: ${{ inputs.builder_ref }}
+          CACHE_ROOT: ${{ runner.temp }}/build
           OUTPUT_ARCHIVE: ${{ github.workspace }}/dist/Lotra-macOS-Apple-Silicon.zip
         shell: bash
         run: bash src/scripts/ci_macos_release.sh build
 
+      - name: Store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release
+          path: dist/Lotra-macOS-Apple-Silicon.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release
+          path: dist
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          ARCHIVE_PATH: ${{ github.workspace }}/dist/Lotra-macOS-Apple-Silicon.zip
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         shell: bash
-        run: bash src/scripts/ci_macos_release.sh publish
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$RELEASE_REPO" >/dev/null
+          gh release upload "$RELEASE_TAG" dist/Lotra-macOS-Apple-Silicon.zip --clobber --repo "$RELEASE_REPO"

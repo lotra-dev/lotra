@@ -1,0 +1,113 @@
+name: macOS App Test
+
+# Opens two finished Mac apps to compare them. Builds and publishes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag
+        required: true
+        type: string
+      test_tag:
+        description: Test tag
+        required: true
+        type: string
+      builder_ref:
+        description: Source revision
+        required: true
+        type: string
+      result_key:
+        description: Public key for the result (base64)
+        required: true
+        type: string
+
+concurrency:
+  group: lotra-macos-test
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 25
+    environment: macos-release
+    permissions:
+      contents: read
+    steps:
+      - name: Prepare
+        env:
+          BUILDER_REPO: ${{ secrets.LOTRA_BUILDER_REPO }}
+          BUILDER_REF: ${{ inputs.builder_ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TEST_TAG: ${{ inputs.test_tag }}
+          RESULT_KEY: ${{ inputs.result_key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^lotra-v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "Invalid release_tag" >&2; exit 2; }
+          [[ "$TEST_TAG" =~ ^[a-z0-9.-]+$ ]] || { echo "Invalid test_tag" >&2; exit 2; }
+          [[ "$BUILDER_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid builder_ref" >&2; exit 2; }
+          [[ "$BUILDER_REPO" == */* ]] || { echo "Missing configuration" >&2; exit 2; }
+          echo "::add-mask::${BUILDER_REPO#*/}"
+          printf '%s' "$RESULT_KEY" | base64 -D > "$RUNNER_TEMP/result.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/result.pem" -noout 2>/dev/null || { echo "Invalid result_key" >&2; exit 2; }
+
+      - name: Authorize
+        id: auth
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          app-id: ${{ secrets.LOTRA_BUILDER_APP_ID }}
+          private-key: ${{ secrets.LOTRA_BUILDER_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.LOTRA_BUILDER_REPO }}
+          permission-contents: read
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ secrets.LOTRA_BUILDER_REPO }}
+          ref: ${{ inputs.builder_ref }}
+          token: ${{ steps.auth.outputs.token }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download
+        env:
+          PUBLIC_TOKEN: ${{ github.token }}
+          TEST_TOKEN: ${{ steps.auth.outputs.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          BUILDER_REPO: ${{ secrets.LOTRA_BUILDER_REPO }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TEST_TAG: ${{ inputs.test_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=Lotra-macOS-Apple-Silicon.zip
+          GH_TOKEN="$PUBLIC_TOKEN" gh release download "$RELEASE_TAG" --repo "$RELEASE_REPO" --pattern "$file" --dir "$RUNNER_TEMP/a" >/dev/null 2>&1
+          GH_TOKEN="$TEST_TOKEN" gh release download "$TEST_TAG" --repo "$BUILDER_REPO" --pattern "$file" --dir "$RUNNER_TEMP/b" >/dev/null 2>&1
+
+      - name: Test
+        shell: bash
+        run: |
+          file=Lotra-macOS-Apple-Silicon.zip
+          bash src/scripts/ci_macos_compare.sh "$RUNNER_TEMP/a/$file" "$RUNNER_TEMP/b/$file" "$RUNNER_TEMP/result" >/dev/null 2>&1
+
+      - name: Lock result
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          openssl rand -hex 32 > "$RUNNER_TEMP/pass"
+          mkdir locked
+          tar -czf - -C "$RUNNER_TEMP" result | openssl enc -aes-256-cbc -pbkdf2 -pass "file:$RUNNER_TEMP/pass" -out locked/result.bin
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/result.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/pass" -out locked/result.key
+
+      - name: Store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: result
+          path: locked
+          if-no-files-found: error
+          retention-days: 1
